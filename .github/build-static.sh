@@ -10,7 +10,7 @@ printf '%s\n' "$version" | LC_ALL=C grep -Exq '(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)
     || { echo 'Expected a build version such as 0.1.0.' >&2; exit 1; }
 test "$(uname -m)" = "$arch"
 
-libs=$(pkg-config --static --libs x11 xext xrender xinerama fontconfig freetype2 harfbuzz)
+libs=$(pkg-config --static --libs x11 xext xrender xinerama xrandr fontconfig freetype2 harfbuzz)
 x11_libs=$(pkg-config --static --libs x11)
 tray_libs=$(pkg-config --static --libs gio-2.0 libcjson)
 make -j4 VERSION="$version" LDFLAGS=-static \

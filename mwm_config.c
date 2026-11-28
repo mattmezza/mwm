@@ -68,7 +68,7 @@ config_defaults(Config *c)
 		.alpha = {255, 255, 255, 255, 255, 0},
 		.usage_colors = {[UsageWarning] = "#e0af68", [UsageDanger] = "#ff5266"},
 		.tray_success_color = "#9ece6a",
-		.ntags = COUNT(tags), .nrules = COUNT(rules),
+		.ntags = COUNT(tags), .nrules = COUNT(rules), .restore_tags = 1,
 		.in_presets = {5, 10, 15, 20, 30, 45, 60, 90, 120, 150, 180, 240, 360, 480, 720},
 		.nin_presets = 15, .at_presets = 12,
 	};
@@ -155,6 +155,7 @@ static const Setting settings[] = {
 	INT("panels", "calendar_width", calendar_width, 300, 900),
 	INT("panels", "clock_width", clock_width, 340, 900),
 	INT("panels", "palette_width", palette_width, 360, 900),
+	INT("monitors", "restore_tags", restore_tags, 0, 1),
 	INT("motion", "animations", animations, 0, 1),
 	INT("motion", "duration", duration, 0, 500), INT("motion", "reduced_motion", reduced_motion, 0, 1),
 	INT("motion", "popup_enter", popup_enter, 0, 500), INT("motion", "popup_exit", popup_exit, 0, 500),
@@ -607,7 +608,7 @@ config_read(Config *c, const char *path, int required, char error[CONFIG_ERROR])
 				*rule = (Rule){.floating = -1};
 			} else {
 				const char *sections[] = {"bar", "layout", "theme", "motion", "tray", "panels", "clock", "system",
-				                          "timezones", "tags", "tag_monitors", "segments", "controls", "applets"};
+				                          "timezones", "tags", "tag_monitors", "monitors", "segments", "controls", "applets"};
 				size_t i = 0;
 				while (i < COUNT(sections) && strcmp(section, sections[i]))
 					++i;

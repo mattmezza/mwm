@@ -110,7 +110,8 @@ and standard utilities including `awk`, `sha256sum`, and `mktemp`.
 ## Build from source
 
 Build dependencies include a C11 compiler, make, CMake, Python 3, pkg-config,
-curl, X11, Xext, Xrender, Fontconfig, FreeType, HarfBuzz, GLib/GIO, cJSON, and optional Xinerama.
+curl, X11, Xext, Xrender, Xrandr, Fontconfig, FreeType, HarfBuzz, GLib/GIO,
+cJSON, and optional Xinerama.
 The first build fetches a pinned [CUI](https://github.com/mattmezza/cui) revision.
 The renderer runs inside the existing X11 host.
 
@@ -228,12 +229,24 @@ super + shift + q    mwmc quit
   monitor's owned tags that are occupied or selected.
 - **`mwmc move tag <mon>`** hands the current tag (and its windows) to another
   monitor and follows it there.
-- **A newly connected monitor owns no tags** unless a `[tag_monitors]` entry
-  assigns one. Claim a tag for it with
-  `mwmc focus tag <name>`.
+- **A display MWM hasn't seen in this session starts without tags** unless a
+  `[tag_monitors]` entry assigns one. Claim a tag for it with `mwmc focus tag <name>`.
 
 The default config assigns tag 1 to monitor 0. Set `1 = -1` under
 `[tag_monitors]` for a blank start.
+
+By default, when you disconnect or disable a display, its tags stay available
+on the focused screen if it remains connected, or on the primary screen.
+When the display returns as an independent screen, MWM returns those tags
+and shows the one that was visible before. MWM keeps
+keyboard focus on the current window when it's still visible. An explicit
+`mwmc move tag` while the display is away cancels that tag's pending return.
+
+MWM uses the RandR connector and display EDID to recognize screens across
+changes in monitor numbering. A unique EDID can also match a display that
+returns on a different connector. This state lasts through suspend and
+`mwmc restart` within the same X session. To turn it off, set
+`restore_tags = false` under `[monitors]` and run `mwmc reload`.
 
 ## Bar and panels
 

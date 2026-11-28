@@ -20,6 +20,18 @@ RUN set -eux; \
     cd /tmp; \
     rm -rf libXau-1.0.12*
 
+# Alpine also ships Xrandr as a shared library.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLO --retry 3 https://xorg.freedesktop.org/archive/individual/lib/libXrandr-1.5.4.tar.xz; \
+    echo 'f7c0b083943e11b4cc3c97e10e2cbbc3920fe0c9c5031ef86fca2eb5df413d767caf53dca266abf65395eb10e55354c8fe59ed6b3265402ffccb919a813bc781  libXrandr-1.5.4.tar.xz' | sha512sum -c; \
+    tar -xf libXrandr-1.5.4.tar.xz; \
+    cd libXrandr-1.5.4; \
+    ./configure --enable-static --disable-shared; \
+    make -j4 install; \
+    cd /tmp; \
+    rm -rf libXrandr-1.5.4*
+
 # Enable the FreeType backend CUI uses. HarfBuzz supplies Unicode data itself.
 RUN set -eux; \
     cd /tmp; \

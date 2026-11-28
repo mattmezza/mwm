@@ -73,7 +73,7 @@ typedef struct {
 	char tray_success_color[64];
 	cui_color tray_success;
 	char tags[MAX_TAGS][64];
-	int tagmon[MAX_TAGS], ntags;
+	int tagmon[MAX_TAGS], ntags, restore_tags;
 	Rule rules[MAX_RULES];
 	int nrules;
 	TimeZone zones[MAX_ZONES];

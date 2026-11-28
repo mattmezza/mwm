@@ -38,6 +38,7 @@
 #ifdef XINERAMA
 #include <X11/extensions/Xinerama.h>
 #endif /* XINERAMA */
+#include <X11/extensions/Xrandr.h>
 #include <X11/extensions/Xrender.h>
 
 #include "shell.h"
@@ -69,6 +70,11 @@ enum { MwmMsg, MwmCmd, MwmReply, MwmLast }; /* IPC atoms */
 typedef struct Monitor Monitor;
 typedef struct Client Client;
 
+typedef struct {
+	char connector[64];
+	uint64_t edid;
+} OutputIdentity;
+
 struct Client {
 	char name[256];
 	char class[64], instance[64];
@@ -93,6 +99,7 @@ struct Monitor {
 	int wx, wy, ww, wh;   /* window/work area  */
 	int by;               /* bar y position    */
 	int seltag;           /* currently shown tag (-1 = none) */
+	OutputIdentity output;
 	Client *sel;          /* last focused client on this monitor */
 	Window barwin;
 	ShellBar bar;
@@ -117,6 +124,21 @@ typedef struct Systray {
 } Systray;
 
 enum { MaxMonitors = 64, RestartLegacySegments = 13 };
+
+typedef struct {
+	int x, y, w, h, tag;
+	OutputIdentity output;
+} MonitorGeometry;
+
+typedef struct {
+	OutputIdentity output;
+	int selected;
+} TagReturn;
+
+typedef struct {
+	OutputIdentity monitors[MaxMonitors];
+	TagReturn pending[MAX_TAGS];
+} RestartOutputs;
 
 /* Private handoff format shared by binaries that implement restart v1. */
 #define RESTART_CHECK "--check-restart-v1"
@@ -261,7 +283,7 @@ static void unmapnotify(XEvent *e);
 static void updatebarpos(Monitor *m);
 static void updatebars(void);
 static void updateclientlist(void);
-static int updategeom(int initial);
+static void updategeom(void);
 static void updatesizehints(Client *c);
 static void updatestatus(void);
 static void updatesystray(void);
@@ -330,6 +352,9 @@ static char *clipboard_title;
 static Time clipboard_time;
 static int running = 1;
 static int shapeext = 0, shapeevbase = 0;
+static int randr_event = -1, randr_error, randr_minor;
+static Atom edid_atom;
+static double monitor_change;
 static Cursor cursor[CurLast];
 static XIM input_method;
 static Display *dpy;
@@ -339,6 +364,7 @@ static Client *fstack = NULL;   /* global focus stack */
 static Window root, wmcheckwin;
 static Systray *systray = NULL;
 static Tag tagstate[MAX_TAGS];
+static TagReturn tag_return[MAX_TAGS];
 
 /* ARGB visual */
 static Visual *visual;
@@ -1252,6 +1278,7 @@ movetagtomon(const char *arg)
 			break;
 		}
 	Window compositor = begin_tag_monitor_slide(src, m, reveal);
+	tag_return[t] = (TagReturn){0};
 	tagstate[t].mon = target;
 	src->seltag = reveal;
 	/* show the moved tag on the target and follow it */
@@ -2144,24 +2171,12 @@ expose(XEvent *e)
 void
 configurenotify(XEvent *e)
 {
-	Monitor *m;
-	Client *c;
 	XConfigureEvent *ev = &e->xconfigure;
 
 	if (ev->window == root) {
 		sw = ev->width;
 		sh = ev->height;
-		if (updategeom(0)) {
-			cancel_tag_slides(0);
-			for (m = mons; m; m = m->next) {
-				for (c = clients; c; c = c->next)
-					if (c->isfullscreen && clientmon(c) == m)
-						resizeclient(c, m->mx, m->my, m->mw, m->mh);
-				XMoveResizeWindow(dpy, m->barwin, m->mx, m->by, m->mw, bh);
-			}
-			focus(NULL);
-			arrange(NULL);
-		}
+		monitor_change = shell_seconds() + 0.05;
 	}
 }
 
@@ -3477,137 +3492,308 @@ createmon(int num)
 	return m;
 }
 
-#ifdef XINERAMA
 static int
-isuniquegeom(XineramaScreenInfo *unique, size_t n, XineramaScreenInfo *info)
+same_geometry(const MonitorGeometry *a, const MonitorGeometry *b)
 {
-	while (n--)
-		if (unique[n].x_org == info->x_org && unique[n].y_org == info->y_org
-		&& unique[n].width == info->width && unique[n].height == info->height)
-			return 0;
-	return 1;
+	return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
 }
-#endif /* XINERAMA */
 
-int
-updategeom(int initial)
+static int
+same_output(const OutputIdentity *a, const OutputIdentity *b)
 {
-	int dirty = 0;
-	int oldcount = 0, nn = 1, i;
-	Monitor *m;
-	int oldseltag[MaxMonitors];
-	struct { int x, y, w, h; } geom[MaxMonitors];
+	return a->edid == b->edid && !strcmp(a->connector, b->connector);
+}
 
-	for (m = mons; m; m = m->next)
-		oldcount++;
-
+static int
+read_monitor_geometry(MonitorGeometry geom[MaxMonitors])
+{
 #ifdef XINERAMA
 	if (XineramaIsActive(dpy)) {
-		int j, k;
+		int nn = 0, count = 0;
 		XineramaScreenInfo *info = XineramaQueryScreens(dpy, &nn);
-		XineramaScreenInfo *unique = ecalloc(nn, sizeof(XineramaScreenInfo));
-		for (j = 0, k = 0; j < nn; j++)
-			if (isuniquegeom(unique, k, &info[j]))
-				memcpy(&unique[k++], &info[j], sizeof(XineramaScreenInfo));
-		XFree(info);
-		nn = k;
-		if (nn > MaxMonitors) nn = MaxMonitors;
-		for (j = 0; j < nn; j++) {
-			geom[j].x = unique[j].x_org;
-			geom[j].y = unique[j].y_org;
-			geom[j].w = unique[j].width;
-			geom[j].h = unique[j].height;
+		for (int i = 0; info && i < nn && count < MaxMonitors; i++) {
+			MonitorGeometry area = {.x = info[i].x_org, .y = info[i].y_org,
+			                        .w = info[i].width, .h = info[i].height, .tag = -1};
+			int index = 0;
+			while (index < count && !same_geometry(&area, &geom[index]))
+				index++;
+			if (index == count)
+				geom[count++] = area;
 		}
-		free(unique);
-	} else
+		if (info)
+			XFree(info);
+		if (count)
+			return count;
+	}
 #endif /* XINERAMA */
-	{
-		nn = 1;
-		geom[0].x = 0;
-		geom[0].y = 0;
-		geom[0].w = sw;
-		geom[0].h = sh;
+	geom[0] = (MonitorGeometry){.w = sw, .h = sh, .tag = -1};
+	return 1;
+}
+
+static uint64_t
+output_edid(RROutput output)
+{
+	Atom type;
+	int format;
+	unsigned long length, extra;
+	unsigned char *bytes = NULL;
+	uint64_t hash = 0;
+	if (XRRGetOutputProperty(dpy, output, edid_atom, 0, 32, False, False,
+	                         XA_INTEGER, &type, &format, &length, &extra, &bytes) == Success
+	    && bytes && type == XA_INTEGER && format == 8 && length == 128) {
+		/* The base block identifies the panel even if a dock changes its extensions. */
+		hash = UINT64_C(14695981039346656037);
+		for (unsigned long i = 0; i < 126; i++)
+			hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
+	}
+	if (bytes)
+		XFree(bytes);
+	return hash;
+}
+
+static int
+read_monitor_outputs(MonitorGeometry geom[], int count, const MonitorGeometry old[], int oldcount)
+{
+	if (randr_event < 0)
+		return 0;
+	XRRScreenResources *resources = randr_minor >= 3 ? XRRGetScreenResourcesCurrent(dpy, root)
+	                                               : XRRGetScreenResources(dpy, root);
+	if (!resources)
+		return 0;
+	RROutput primary = randr_minor >= 3 ? XRRGetOutputPrimary(dpy, root) : None;
+	int primary_monitor = 0;
+	int rank[MaxMonitors] = {0};
+	for (int i = 0; i < resources->ncrtc; i++) {
+		XRRCrtcInfo *crtc = XRRGetCrtcInfo(dpy, resources, resources->crtcs[i]);
+		if (!crtc)
+			continue;
+		MonitorGeometry area = {.x = crtc->x, .y = crtc->y, .w = crtc->width, .h = crtc->height};
+		int index = 0;
+		while (index < count && !same_geometry(&area, &geom[index]))
+			index++;
+		if (crtc->mode && index < count) {
+			for (int j = 0; j < crtc->noutput; j++) {
+				RROutput output = crtc->outputs[j];
+				XRROutputInfo *info = XRRGetOutputInfo(dpy, resources, output);
+				if (!info)
+					continue;
+				OutputIdentity id = {0};
+				if (info->nameLen > 0 && info->nameLen < (int)sizeof id.connector)
+					memcpy(id.connector, info->name, info->nameLen);
+				XRRFreeOutputInfo(info);
+				if (!id.connector[0])
+					continue;
+				int preference = 1;
+				/* A mirrored rectangle represents a single display. Prefer the
+				 * primary output, then a display already occupying this area. */
+				for (int k = 0; k < oldcount; k++)
+					if (!strcmp(id.connector, old[k].output.connector))
+						preference = same_geometry(&area, &old[k]) ? 3 : 2;
+				if (output == primary) {
+					primary_monitor = index;
+					preference = 4;
+				}
+				if (preference > rank[index]) {
+					id.edid = output_edid(output);
+					geom[index].output = id;
+					rank[index] = preference;
+				}
+			}
+		}
+		XRRFreeCrtcInfo(crtc);
+	}
+	XRRFreeScreenResources(resources);
+	return primary_monitor;
+}
+
+static int
+find_output(const OutputIdentity *id, const MonitorGeometry geom[], int count,
+            const OutputIdentity known[], int nknown, int returning)
+{
+	if (!id->connector[0])
+		return -1;
+	int port = -1, edid = -1, matches = 0;
+	for (int i = 0; i < count; i++) {
+		const OutputIdentity *candidate = &geom[i].output;
+		if (same_output(id, candidate))
+			return i;
+		if (!strcmp(id->connector, candidate->connector) &&
+		    (!id->edid || (!returning && !candidate->edid)))
+			port = i;
+		if (id->edid && id->edid == candidate->edid) {
+			edid = i;
+			matches++;
+		}
+	}
+	if (matches == 1) {
+		for (int i = 0; i < nknown; i++)
+			if (known[i].edid == id->edid && strcmp(known[i].connector, id->connector))
+				return port;
+		return edid;
+	}
+	return port;
+}
+
+static int
+reassign_monitor_tags(const MonitorGeometry old[], int oldcount, int selected,
+                      MonitorGeometry geom[], int count, int primary, int mapping[])
+{
+	OutputIdentity known[MaxMonitors + MAX_TAGS];
+	int nknown = 0;
+	int matched[MaxMonitors] = {0};
+	for (int i = 0; i < oldcount; i++)
+		known[nknown++] = old[i].output;
+	for (int t = 0; t < MAX_TAGS; t++)
+		if (tag_return[t].output.connector[0])
+			known[nknown++] = tag_return[t].output;
+
+	for (int i = 0; i < oldcount; i++) {
+		int dest = find_output(&old[i].output, geom, count, known, nknown, 0);
+		if (dest >= 0 && !matched[dest]) {
+			mapping[i] = dest;
+			matched[dest] = 1;
+			if (!geom[dest].output.edid)
+				geom[dest].output.edid = old[i].output.edid;
+		} else {
+			mapping[i] = -1;
+		}
+	}
+	/* Logical monitors can lack an associated RandR output. */
+	for (int i = 0; i < oldcount; i++) {
+		if (mapping[i] >= 0 || old[i].output.connector[0])
+			continue;
+		for (int j = 0; j < count; j++) {
+			if (!matched[j] && same_geometry(&old[i], &geom[j])) {
+				mapping[i] = j;
+				matched[j] = 1;
+				break;
+			}
+		}
+		if (mapping[i] < 0 && i < count && !matched[i] && !geom[i].output.connector[0]) {
+			mapping[i] = i;
+			matched[i] = 1;
+		}
 	}
 
-	if (nn != oldcount)
-		dirty = 1;
-	else {
-		i = 0;
-		for (m = mons; m && i < nn; m = m->next, i++)
-			if (m->mx != geom[i].x || m->my != geom[i].y ||
-			    m->mw != geom[i].w || m->mh != geom[i].h)
-				dirty = 1;
+	int fallback = selected >= 0 && mapping[selected] >= 0 ? mapping[selected] : primary;
+	for (int i = 0; i < oldcount; i++)
+		if (mapping[i] >= 0)
+			geom[mapping[i]].tag = old[i].tag;
+	for (int t = 0; t < MAX_TAGS; t++) {
+		int owner = tagstate[t].mon, configured = settings.tagmon[t];
+		if (owner < 0) {
+			if (configured >= 0 && configured < count && !matched[configured])
+				tagstate[t].mon = configured;
+			continue;
+		}
+		if (mapping[owner] >= 0) {
+			tagstate[t].mon = mapping[owner];
+			continue;
+		}
+		tagstate[t].mon = fallback;
+		/* A tag already on a temporary screen keeps its original return target. */
+		if (settings.restore_tags && !tag_return[t].output.connector[0])
+			tag_return[t] = (TagReturn){old[owner].output, old[owner].tag == t};
 	}
+	if (selected >= 0 && mapping[selected] < 0)
+		geom[fallback].tag = old[selected].tag;
+	for (int t = 0; t < MAX_TAGS; t++) {
+		int dest = find_output(&tag_return[t].output, geom, count, known, nknown, 1);
+		if (dest < 0)
+			continue;
+		tagstate[t].mon = dest;
+		if (tag_return[t].selected)
+			geom[dest].tag = t;
+		tag_return[t] = (TagReturn){0};
+	}
+	for (int i = 0; i < count; i++) {
+		if (geom[i].tag >= 0 && tagstate[geom[i].tag].mon == i)
+			continue;
+		geom[i].tag = -1;
+		for (int t = 0; t < MAX_TAGS; t++)
+			if (tagstate[t].mon == i) {
+				geom[i].tag = t;
+				break;
+			}
+	}
+	return fallback;
+}
+
+static int
+snapshot_monitors(MonitorGeometry geom[], Monitor *monitors[])
+{
+	int count = 0;
+	for (Monitor *m = mons; m; m = m->next) {
+		geom[count] = (MonitorGeometry){m->mx, m->my, m->mw, m->mh, m->seltag, m->output};
+		monitors[count++] = m;
+	}
+	return count;
+}
+
+static void
+updategeom(void)
+{
+	MonitorGeometry old[MaxMonitors], geom[MaxMonitors];
+	Monitor *previous[MaxMonitors], *current[MaxMonitors];
+	int oldcount = snapshot_monitors(old, previous);
+	int count = read_monitor_geometry(geom);
+	int primary = read_monitor_outputs(geom, count, old, oldcount);
+	int dirty = count != oldcount;
+	for (int i = 0; !dirty && i < count; i++)
+		dirty = !same_geometry(&old[i], &geom[i]) || !same_output(&old[i].output, &geom[i].output);
 	if (!dirty)
-		return 0;
+		return;
 
 	shell_panel_close(&shell, &panel);
 	shell_popup_exit_reset(&shell, &panel_exit);
 	shell_tooltip_close(&shell, &tooltip);
-	/* snapshot old per-monitor selected tags by index */
-	for (i = 0; i < MaxMonitors; i++)
-		oldseltag[i] = -1;
-	for (i = 0, m = mons; m && i < MaxMonitors; m = m->next, i++)
-		oldseltag[i] = m->seltag;
+	int oldowner[MAX_TAGS], mapping[MaxMonitors];
+	for (int t = 0; t < MAX_TAGS; t++)
+		oldowner[t] = tagstate[t].mon;
+	Client *focused = selmon ? selmon->sel : NULL;
+	int selected = reassign_monitor_tags(old, oldcount, selmon ? selmon->num : -1,
+	                                     geom, count, primary, mapping);
 
-	/* tear down old monitors (clients are global, so they survive) */
-	while (mons) {
-		m = mons;
-		mons = mons->next;
-		if (m->barwin) {
-			XUnmapWindow(dpy, m->barwin);
+	Monitor **tail = &mons;
+	for (int i = 0; i < count; i++) {
+		Monitor *m = createmon(i);
+		m->mx = m->wx = geom[i].x;
+		m->my = m->wy = geom[i].y;
+		m->mw = m->ww = geom[i].w;
+		m->mh = m->wh = geom[i].h;
+		m->seltag = geom[i].tag;
+		m->output = geom[i].output;
+		*tail = current[i] = m;
+		tail = &m->next;
+	}
+	selmon = current[selected];
+	updatebars();
+	if (!oldcount)
+		return;
+
+	cancel_tag_slides(0);
+	for (Client *c = clients; c; c = c->next) {
+		int owner = oldowner[c->tag];
+		Monitor *dest = clientmon(c);
+		if (owner >= 0 && dest &&
+		    (mapping[owner] != dest->num || !same_geometry(&old[owner], &geom[dest->num])))
+			moveclientgeometry(c, previous[owner], dest);
+	}
+	for (int i = 0; i < oldcount; i++) {
+		Monitor *m = previous[i];
+		Client *c = m->sel;
+		if (c && ISVISIBLE(c) && clientmon(c)->num == mapping[i])
+			clientmon(c)->sel = c;
+		else if (c)
+			unfocus(c, 0);
+		if (m->barwin)
 			XDestroyWindow(dpy, m->barwin);
-		}
 		shell_surface_free(&shell, &m->bar.surface);
 		free(m);
 	}
-
-	/* build new monitors */
-	mons = NULL;
-	{
-		Monitor **tail = &mons;
-		for (i = 0; i < nn; i++) {
-			m = createmon(i);
-			m->mx = m->wx = geom[i].x;
-			m->my = m->wy = geom[i].y;
-			m->mw = m->ww = geom[i].w;
-			m->mh = m->wh = geom[i].h;
-			if (i < oldcount)
-				m->seltag = oldseltag[i];
-			*tail = m;
-			tail = &m->next;
-		}
-	}
-
-	/* reassign tags whose owner monitor disappeared */
-	for (i = 0; i < MAX_TAGS; i++)
-		if (tagstate[i].mon >= nn)
-			tagstate[i].mon = nn - 1;
-
-	/* apply default tag->monitor rules for newly appeared monitors */
-	for (i = 0; i < MAX_TAGS; i++) {
-		int mon = settings.tagmon[i];
-		if (mon >= 0 && mon < nn && (mon >= oldcount || initial) && tagstate[i].mon < 0)
-			tagstate[i].mon = mon;
-	}
-
-	/* ensure each monitor shows one of its owned tags if it has any */
-	for (m = mons; m; m = m->next) {
-		if (m->seltag >= 0 && tagstate[m->seltag].mon == m->num)
-			continue;
-		m->seltag = -1;
-		for (i = 0; i < MAX_TAGS; i++)
-			if (tagstate[i].mon == m->num) {
-				m->seltag = i;
-				break;
-			}
-	}
-
-	updatebars();
-	selmon = mons;
-	if (!initial)
-		updatesystray();
-	return 1;
+	focus(focused);
+	arrange(NULL);
+	updatesystray();
 }
 
 static void
@@ -3689,6 +3875,8 @@ int
 xerror(Display *dpy, XErrorEvent *ee)
 {
 	if (ee->error_code == BadWindow
+	|| (randr_event >= 0 && (ee->error_code == randr_error + BadRROutput ||
+	                        ee->error_code == randr_error + BadRRCrtc))
 	|| (ee->request_code == X_SetInputFocus && ee->error_code == BadMatch)
 	|| (ee->request_code == X_PolyText8 && ee->error_code == BadDrawable)
 	|| (ee->request_code == X_PolyFillRectangle && ee->error_code == BadDrawable)
@@ -3802,6 +3990,8 @@ applystyle(const Config *next)
 			cancel_tag_slides(stop);
 	}
 	settings = *next;
+	if (!settings.restore_tags)
+		memset(tag_return, 0, sizeof tag_return);
 	if (!first)
 		publish_window_motion();
 	++theme_revision;
@@ -3987,7 +4177,22 @@ setup(const RestartState *state)
 		timer = (ShellTimer){.active = state->timer.active, .at = state->timer.at,
 		                     .due = state->timer.due, .wall = state->timer.wall};
 	}
-	updategeom(1);
+	int randr_major;
+	if (XRRQueryExtension(dpy, &randr_event, &randr_error)
+	    && XRRQueryVersion(dpy, &randr_major, &randr_minor)
+	    && (randr_major > 1 || (randr_major == 1 && randr_minor >= 2))) {
+		if (randr_major > 1)
+			randr_minor = 5;
+		edid_atom = XInternAtom(dpy, "EDID", False);
+		int mask = RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+		           RROutputChangeNotifyMask | RROutputPropertyNotifyMask;
+		if (randr_minor >= 4)
+			mask |= RRResourceChangeNotifyMask;
+		XRRSelectInput(dpy, root, mask);
+	} else {
+		randr_event = -1;
+	}
+	updategeom();
 	if (settings.showsystray || systray)
 		updatesystray();
 
@@ -4174,6 +4379,12 @@ save_session(FILE *file, Window requestor)
 	if (fwrite(segments, sizeof segments, 1, file) != 1 ||
 	    fwrite(timer.message, sizeof timer.message, 1, file) != 1)
 		return 0;
+	RestartOutputs outputs = {0};
+	for (Monitor *m = mons; m; m = m->next)
+		outputs.monitors[m->num] = m->output;
+	memcpy(outputs.pending, tag_return, sizeof tag_return);
+	if (fwrite(&outputs, sizeof outputs, 1, file) != 1)
+		return 0;
 	return fflush(file) == 0 && fseek(file, 0, SEEK_SET) == 0;
 }
 
@@ -4244,40 +4455,41 @@ restart(Window requestor)
 }
 
 static void
-restore_monitors(const RestartState *state, Monitor *mapping[MaxMonitors])
+restore_monitors(const RestartState *state, const RestartOutputs *outputs,
+                 Monitor *mapping[MaxMonitors])
 {
+	MonitorGeometry old[MaxMonitors], geom[MaxMonitors];
+	Monitor *monitors[MaxMonitors];
+	int count = snapshot_monitors(geom, monitors);
+	int indices[MaxMonitors];
 	for (int i = 0; i < state->nmon; ++i) {
 		const RestartMonitor *saved = &state->monitors[i];
-		Monitor *m;
-		for (m = mons; m; m = m->next)
-			if (m->mx == saved->x && m->my == saved->y && m->mw == saved->w && m->mh == saved->h)
-				break;
-		mapping[i] = m ? m : recttomon(saved->x, saved->y, saved->w, saved->h);
+		old[i] = (MonitorGeometry){saved->x, saved->y, saved->w, saved->h, saved->tag,
+		                           outputs->monitors[i]};
 	}
-	selmon = mapping[state->selected];
+	for (int i = 0; i < count; i++) {
+		geom[i].tag = -1;
+		geom[i].output = (OutputIdentity){0};
+	}
+	int primary = read_monitor_outputs(geom, count, old, state->nmon);
 	for (int i = 0; i < MAX_TAGS; ++i) {
 		int owner = state->tags[i].mon;
-		if (owner >= 0) {
+		if (owner >= 0 && owner < state->nmon)
 			tagstate[i] = state->tags[i];
-			tagstate[i].mon = mapping[owner]->num;
-		}
+		else
+			tagstate[i].mon = -1;
 	}
-	for (Monitor *m = mons; m; m = m->next) {
-		m->seltag = -1;
-		for (int tag = 0; tag < MAX_TAGS; ++tag)
-			if (tagstate[tag].mon == m->num) {
-				m->seltag = tag;
-				break;
-			}
+	if (settings.restore_tags)
+		memcpy(tag_return, outputs->pending, sizeof tag_return);
+	int selected = reassign_monitor_tags(old, state->nmon, state->selected,
+	                                     geom, count, primary, indices);
+	for (int i = 0; i < state->nmon; i++)
+		mapping[i] = monitors[indices[i] >= 0 ? indices[i] : selected];
+	for (int i = 0; i < count; i++) {
+		monitors[i]->seltag = geom[i].tag;
+		monitors[i]->output = geom[i].output;
 	}
-	for (int i = 0; i < state->nmon; ++i) {
-		int tag = state->monitors[i].tag;
-		if (tag >= 0 && tagstate[tag].mon == mapping[i]->num)
-			mapping[i]->seltag = tag;
-	}
-	int tag = state->monitors[state->selected].tag;
-	if (tag >= 0)
-		selmon->seltag = tag;
+	selmon = monitors[selected];
 }
 
 static Client *
@@ -4378,6 +4590,14 @@ resume_session(FILE *file, const RestartState *state)
 	bytes = fread(timer_message, 1, sizeof timer_message, file);
 	if (ferror(file) || (bytes && (bytes != sizeof timer_message || timer_message[sizeof timer_message-1])))
 		die("mwm: incomplete timer message");
+	RestartOutputs outputs = {0};
+	bytes = fread(&outputs, 1, sizeof outputs, file);
+	if (ferror(file) || (bytes && bytes != sizeof outputs))
+		die("mwm: incomplete display state");
+	for (int i = 0; i < state->nmon; i++)
+		outputs.monitors[i].connector[sizeof outputs.monitors[i].connector-1] = 0;
+	for (int t = 0; t < MAX_TAGS; t++)
+		outputs.pending[t].output.connector[sizeof outputs.pending[t].output.connector-1] = 0;
 	fclose(file);
 
 	/* Retire the previous resources under one grab. The server reparents and
@@ -4410,7 +4630,7 @@ resume_session(FILE *file, const RestartState *state)
 		memcpy(timer.message, timer_message, sizeof timer.message);
 	}
 	Monitor *mapping[MaxMonitors];
-	restore_monitors(state, mapping);
+	restore_monitors(state, &outputs, mapping);
 
 	Client **link = &clients;
 	for (size_t i = 0; i < state->nclients; ++i) {
@@ -4418,6 +4638,16 @@ resume_session(FILE *file, const RestartState *state)
 		if (c) {
 			*link = c;
 			link = &c->next;
+			int owner = state->tags[c->tag].mon;
+			Monitor *dest = clientmon(c);
+			if (owner >= 0 && owner < state->nmon && dest) {
+				const RestartMonitor *from = &state->monitors[owner];
+				if (from->x != dest->mx || from->y != dest->my || from->w != dest->mw || from->h != dest->mh) {
+					Monitor previous = {.mx = from->x, .my = from->y, .mw = from->w, .mh = from->h};
+					updatebarpos(&previous);
+					moveclientgeometry(c, &previous, dest);
+				}
+			}
 		}
 	}
 	link = &fstack;
@@ -4441,6 +4671,7 @@ resume_session(FILE *file, const RestartState *state)
 			XDeleteProperty(dpy, icons[i], wmatom[WMState]);
 		}
 	}
+	Monitor *selected_monitor = selmon;
 	scan();
 	updateclientlist();
 	for (int i = 0; i < state->nmon; ++i) {
@@ -4451,8 +4682,8 @@ resume_session(FILE *file, const RestartState *state)
 			XSetWindowBorder(dpy, c->win, 0xff000000UL | shell_rgb(settings.palette[SchemeSel][ColBorder]));
 		}
 	}
-	selmon = mapping[state->selected];
-	focus(selmon->sel);
+	selmon = selected_monitor;
+	focus(wintoclient(state->monitors[state->selected].focus));
 	arrange(NULL);
 	updatesystray();
 	XUngrabServer(dpy);
@@ -5224,7 +5455,15 @@ run(void)
 			XNextEvent(dpy, &ev);
 			if (panel.ic && XFilterEvent(&ev, None))
 				continue;
-			if (panel.win && ev.xany.window == panel.win &&
+			if (randr_event >= 0 && ev.type == randr_event + RRScreenChangeNotify) {
+				XRRUpdateConfiguration(&ev);
+				monitor_change = shell_seconds() + 0.05;
+			} else if (randr_event >= 0 && ev.type == randr_event + RRNotify) {
+				XRRNotifyEvent *notify = (XRRNotifyEvent *)&ev;
+				if (notify->subtype != RRNotify_OutputProperty ||
+				    ((XRROutputPropertyNotifyEvent *)&ev)->property == edid_atom)
+					monitor_change = shell_seconds() + 0.05;
+			} else if (panel.win && ev.xany.window == panel.win &&
 			    (ev.type == KeyPress || ev.type == ButtonPress || ev.type == ButtonRelease ||
 			     ev.type == Expose || ev.type == MotionNotify))
 				panel_event(&ev);
@@ -5233,7 +5472,13 @@ run(void)
 		}
 		if (!running)
 			break;
+		if (monitor_change && monitor_change <= shell_seconds()) {
+			monitor_change = 0;
+			updategeom();
+		}
 		int timeout = ui_tick();
+		if (monitor_change)
+			timeout = MIN(timeout, MAX(1, (int)ceil(1000 * (monitor_change - shell_seconds()))));
 		XFlush(dpy);
 		if (!XPending(dpy) && poll(&display, 1, timeout) < 0 && errno != EINTR)
 			die("mwm: poll:");
