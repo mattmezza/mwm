@@ -1,5 +1,7 @@
 #!/bin/sh
 # Run on a private X server and bus, for example xvfb-run -a dbus-run-session -- sh tests/tray.sh.
+# For hotplug coverage set MWM_TEST_DUMMY_HOTPLUG=1 on a private Xorg dummy
+# server with DUMMY0 active, DUMMY1 disabled, and room for another 640x480 output.
 set -eu
 
 export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:?start a private D-Bus session}"
@@ -245,4 +247,22 @@ if xwininfo -id "$palette_id" >/dev/null 2>&1; then
     exit 1
 fi
 key Escape
+if [ "${MWM_TEST_DUMMY_HOTPLUG:-0}" = 1 ]; then
+    monitor_count() { [ "$("$control" query monitors | grep -c '^mon ')" -eq "$1" ]; }
+    printf '\n[tray]\nsystraymon = 0\n' >>"$dir/config.ini"
+    "$control" reload
+    xrandr --addmode DUMMY1 640x480
+    xrandr --output DUMMY1 --mode 640x480 --below DUMMY0
+    eventually monitor_count 2
+    open Notifications
+    key Escape
+    eventually no_panel Notifications
+    xrandr --output DUMMY1 --off
+    eventually monitor_count 1
+    test "$bell_id" = "$(icon Notifications)"
+    open Notifications
+    key Escape
+    eventually no_panel Notifications
+    printf 'Tray icons stayed clickable across display changes.\n'
+fi
 printf 'Wi-Fi, VPN, Bluetooth, notification ordering, config reload, popup motion and tray handoff passed.\n'

@@ -1905,6 +1905,11 @@ paintbar(Monitor *m, time_t now, double tick, int separator)
 	if (tooltip.mapped && shell_bar_metric(&m->bar, m->bar.hover_x, m->bar.hover_y) != MetricNone)
 		tooltip.dirty = 1;
 	if (owns_tray) {
+		/* A replacement bar maps above the existing tray on display changes. */
+		if (state.map && systray->mapped) {
+			XWindowChanges stack = {.sibling = m->barwin, .stack_mode = Above};
+			XConfigureWindow(dpy, systray->win, CWSibling | CWStackMode, &stack);
+		}
 		int x = m->mx + m->bar.tray_x;
 		int y = m->by + inset + slide + settings.systrayvertpad;
 		int top = MAX(0, m->my-y);
