@@ -64,6 +64,13 @@ def exercise(root, wm, control):
     def window_x(win):
         return int(re.search(r"Absolute upper-left X:\s+(-?\d+)", run("xwininfo", "-id", win))[1])
 
+    def clock_bars():
+        # With datetime as the only segment, any nonempty bar shape shows the clock.
+        bars = re.findall(r'(0x[0-9a-f]+).*"mwm" "mwm".*800x\d+\+(\d+)\+',
+                          run("xwininfo", "-root", "-tree"))
+        return {int(x) for win, x in bars
+                if re.search(r"Window shape extents:\s+[1-9]\d*x", run("xwininfo", "-id", win, "-shape"))}
+
     def edid(n, serial):
         run(root / "edid", f"DUMMY{n}", str(serial))
 
@@ -197,6 +204,22 @@ def exercise(root, wm, control):
         display(2)
         display(1, 800)
         expect({1: 0, 2: 800, 3: 1600, 4: 0}, {0: 1, 800: 2, 1600: 3})
+
+        config.write_text("[bar]\nsegments = | | datetime\n[motion]\nanimations = false\n")
+        cmd("reload")
+        wait_for(clock_bars, {0}, "clock on primary display")
+        run("xrandr", "--output", "DUMMY3", "--primary")
+        wait_for(clock_bars, {1600}, "clock follows primary output changes")
+        cmd("segment", "toggle", "datetime")
+        wait_for(clock_bars, set(), "clock hidden")
+        cmd("segment", "toggle", "datetime")
+        wait_for(clock_bars, {1600}, "clock still only on primary after toggle")
+        display(3)
+        wait_for(clock_bars, {0}, "clock returns to fallback display")
+        with config.open("a") as cfg:
+            cfg.write("\n[bar]\nprimary_segments =\n")
+        cmd("reload")
+        wait_for(clock_bars, {0, 800}, "empty primary_segments allows repeating the clock")
         cmd("quit")
 
 

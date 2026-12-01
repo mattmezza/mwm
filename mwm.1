@@ -71,6 +71,15 @@ to a comma-separated list of configured segment names to start them hidden.
 They remain available through
 .BR "mwmc segment toggle NAME" .
 .PP
+Set
+.B primary_segments
+under
+.B [bar]
+to a comma-separated list of configured placements to show only on the
+RandR primary display. By default this covers shared placements without
+tags, layout, title or tray. An empty value allows shared placements on
+every display.
+.PP
 MWM returns tags to their display when it reconnects as an independent screen.
 Set
 .B restore_tags = false

@@ -1,5 +1,5 @@
 # mwm version
-VERSION = 0.8.0
+VERSION = 0.8.1
 
 PREFIX    = /usr/local
 MANPREFIX = $(PREFIX)/share/man

@@ -359,6 +359,7 @@ static Cursor cursor[CurLast];
 static XIM input_method;
 static Display *dpy;
 static Monitor *mons, *selmon;
+static int primary_monitor;
 static Client *clients = NULL;  /* global attach/tile order */
 static Client *fstack = NULL;   /* global focus stack */
 static Window root, wmcheckwin;
@@ -1904,7 +1905,8 @@ paintbar(Monitor *m, time_t now, double tick, int separator)
 		.tray_width = tray_width, .tray_shown = tray_width && systrayvisible && settings.showsystray,
 		.tag = m->seltag, .layout = m->seltag < 0 ? -1 : tagstate[m->seltag].layout,
 		.title = m->sel ? m->sel->name : "", .status = stext, .system = &system_stats,
-		.controls = &controls, .hidden = hidden_segments, .clock_separator = separator,
+		.controls = &controls, .clock_separator = separator,
+		.hidden = hidden_segments | (m->num == primary_monitor ? 0 : settings.primary_segments),
 	};
 	int urgency[MAX_TAGS] = {0}, occupancy[MAX_TAGS] = {0};
 	for (Client *c = clients; c; c = c->next) {
@@ -3738,15 +3740,21 @@ updategeom(void)
 	int oldcount = snapshot_monitors(old, previous);
 	int count = read_monitor_geometry(geom);
 	int primary = read_monitor_outputs(geom, count, old, oldcount);
+	int primary_changed = primary_monitor != primary;
+	primary_monitor = primary;
 	int dirty = count != oldcount;
 	for (int i = 0; !dirty && i < count; i++)
 		dirty = !same_geometry(&old[i], &geom[i]) || !same_output(&old[i].output, &geom[i].output);
-	if (!dirty)
+	if (!dirty && !primary_changed)
 		return;
 
 	shell_panel_close(&shell, &panel);
 	shell_popup_exit_reset(&shell, &panel_exit);
 	shell_tooltip_close(&shell, &tooltip);
+	if (!dirty) {
+		drawbars();
+		return;
+	}
 	int oldowner[MAX_TAGS], mapping[MaxMonitors];
 	for (int t = 0; t < MAX_TAGS; t++)
 		oldowner[t] = tagstate[t].mon;
@@ -4472,6 +4480,7 @@ restore_monitors(const RestartState *state, const RestartOutputs *outputs,
 		geom[i].output = (OutputIdentity){0};
 	}
 	int primary = read_monitor_outputs(geom, count, old, state->nmon);
+	primary_monitor = primary;
 	for (int i = 0; i < MAX_TAGS; ++i) {
 		int owner = state->tags[i].mon;
 		if (owner >= 0 && owner < state->nmon)

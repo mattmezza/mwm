@@ -44,7 +44,7 @@ typedef struct {
 	int barseggap, segradius, tagradius, titlealign, barfontsize, separators;
 	BarPlacement segments[MAX_BAR_SEGMENTS];
 	int nsegments, custom_segments;
-	unsigned hidden_segments;
+	unsigned hidden_segments, primary_segments;
 	int timer_indicator;
 	int cpu_interval, cpu_history, cpu_width, gpu_history, gpu_width, ram_history, ram_width;
 	int show_temperature, cpu_temp_critical, gpu_temp_critical;

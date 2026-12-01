@@ -427,8 +427,11 @@ segment_definition(BarPlacement *definition, const char *name, char *value)
 static int
 read_segments(Config *c, char *value, const BarPlacement *definitions, int count)
 {
+	const unsigned local_items = (1u << BarTags) | (1u << BarLayout) |
+	                             (1u << BarTitle) | (1u << BarTray);
 	unsigned seen = 0;
 	c->nsegments = 0;
+	c->primary_segments = 0;
 	for (enum BarAlign align = BarLeft; align < BarAlignCount; ++align) {
 		char *group = strsep(&value, "|");
 		if (!group)
@@ -453,12 +456,16 @@ read_segments(Config *c, char *value, const BarPlacement *definitions, int count
 					segment = definitions[i];
 			if (!segment.count)
 				return 0;
+			unsigned items = 0;
 			for (int i = 0; i < segment.count; ++i) {
 				unsigned bit = 1u << segment.items[i];
 				if (seen & bit)
 					return 0;
-				seen |= bit;
+				items |= bit;
 			}
+			seen |= items;
+			if (!(items & local_items))
+				c->primary_segments |= 1u << c->nsegments;
 			segment.align = align;
 			c->segments[c->nsegments++] = segment;
 		}
@@ -476,18 +483,18 @@ config_segment(const Config *c, const char *name)
 }
 
 static int
-read_hidden_segments(Config *c, char *value)
+read_segment_mask(const Config *c, char *value, unsigned *mask)
 {
-	unsigned hidden = 0;
+	unsigned result = 0;
 	if (*value) {
 		while (value) {
 			int index = config_segment(c, trim(strsep(&value, ",")));
-			if (index < 0 || (hidden & (1u << index)))
+			if (index < 0 || (result & (1u << index)))
 				return 0;
-			hidden |= 1u << index;
+			result |= 1u << index;
 		}
 	}
-	c->hidden_segments = hidden;
+	*mask = result;
 	return 1;
 }
 
@@ -561,9 +568,9 @@ config_read(Config *c, const char *path, int required, char error[CONFIG_ERROR])
 	char line[1024], section[80] = "";
 	int number = 0;
 	int rule_lines[MAX_RULES] = {0}, tag_lines[MAX_TAGS] = {0};
-	int custom_rules = 0, placement_line = 0, hidden_line = 0, defined = 0;
+	int custom_rules = 0, placement_line = 0, hidden_line = 0, primary_line = 0, defined = 0;
 	BarPlacement definitions[MAX_BAR_SEGMENTS] = {0};
-	char placement[sizeof line], hidden[sizeof line] = "";
+	char placement[sizeof line], hidden[sizeof line] = "", primary[sizeof line];
 	strcpy(placement, default_segments);
 	Rule *rule = NULL;
 	const char *reason = NULL;
@@ -637,6 +644,11 @@ config_read(Config *c, const char *path, int required, char error[CONFIG_ERROR])
 			hidden_line = number;
 			continue;
 		}
+		if (!strcmp(section, "bar") && !strcmp(key, "primary_segments")) {
+			strcpy(primary, value);
+			primary_line = number;
+			continue;
+		}
 		if (!strcmp(section, "segments")) {
 			int i = 0;
 			while (i < defined && strcmp(definitions[i].name, key))
@@ -664,9 +676,13 @@ config_read(Config *c, const char *path, int required, char error[CONFIG_ERROR])
 		number = placement_line;
 		reason = "invalid segment placement or repeated bar item";
 	}
-	if (!reason && !read_hidden_segments(c, hidden)) {
+	if (!reason && !read_segment_mask(c, hidden, &c->hidden_segments)) {
 		number = hidden_line;
 		reason = "unknown or repeated name in hidden_segments";
+	}
+	if (!reason && primary_line && !read_segment_mask(c, primary, &c->primary_segments)) {
+		number = primary_line;
+		reason = "unknown or repeated name in primary_segments";
 	}
 	c->custom_segments = placement_line != 0;
 	if (!reason && c->battery_critical > c->battery_low)

@@ -498,6 +498,13 @@ and `mwmc segment toggle system` or its keyboard shortcut to show or hide the
 segment during the session. Reload and hot restart preserve live toggles for
 segments whose configured visibility stays the same.
 
+With multiple displays, shared segments such as status, system activity,
+power and date/time appear on the RandR primary display. Tags and window
+titles stay with their respective displays, and the tray follows its own
+monitor setting. Set `primary_segments` under `[bar]` to choose which
+configured placements appear only on the primary display. An empty value
+allows shared segments on every bar.
+
 ## Configuration
 
 ```sh
